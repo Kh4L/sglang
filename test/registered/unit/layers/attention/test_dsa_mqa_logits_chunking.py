@@ -5,6 +5,7 @@ import types
 from unittest import mock
 
 import pytest
+import torch
 
 from sglang.srt.layers.attention import mqa_logits_utils
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -60,6 +61,57 @@ def test_deterministic_inference_budget_ignores_free_memory():
     ((budget, queried),) = results
     assert not queried
     assert budget == _budget(deterministic=False, free_bytes=64 * 2**30)[0]
+
+
+def test_torch_packed_mqa_scores_respect_request_boundaries(monkeypatch):
+    """Packed prefill must honor the Torch fallback and mask adjacent keys in each chunk."""
+    from sglang.kernels.ops.attention.dsv4 import topk
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention import sparse_mqa_backend as mqa
+    from sglang.srt.layers.attention.dsa.utils import resolve_fp8_mqa_logits_fn
+
+    lens = torch.tensor([2049, 2], dtype=torch.int32)
+    keys = torch.zeros(2051, 128)
+    keys[[0, 2048, 2049, 2050], 0] = torch.tensor([1.0, 2.0, -4.0, float("nan")])
+    scales = torch.ones(2051, 1)
+    scales[2048:2050, 0] = torch.tensor([2.0, 4.0])
+    packed = keys.to(torch.float8_e4m3fn).view(torch.uint8), scales.view(torch.uint8)
+    backend = types.SimpleNamespace(
+        index_topk=2048,
+        ordered=False,
+        req_to_token=torch.arange(2 * 2049).view(2, 2049),
+        token_to_kv_pool=types.SimpleNamespace(
+            get_index_k_scale_buffer=lambda *_: packed
+        ),
+    )
+    batch = types.SimpleNamespace(
+        req_pool_indices=torch.arange(2), seq_lens=lens, seq_lens_cpu=lens
+    )
+    rows = mqa.SparseMqaRows(torch.arange(2), torch.tensor([2049, 1]))
+    q = torch.zeros(2, 2, 128)
+    q[:, 0, 0], q[:, 1, 0] = 1, -1
+    chunks = []
+    monkeypatch.setattr(mqa, "_score_chunk_size", lambda _: 1)
+    monkeypatch.setattr(
+        topk, "topk_transform_packed_v2", lambda scores, *_, **kw: chunks.append(scores)
+    )
+    resolve_fp8_mqa_logits_fn.cache_clear()
+    try:
+        with envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(True):
+            mqa.SparseMqaAttnBackend._topk_slots(
+                backend,
+                types.SimpleNamespace(layer_id=0),
+                batch,
+                rows,
+                max_len=2049,
+                index_q=q.to(torch.float8_e4m3fn),
+                index_weights=torch.tensor([[2.0, 3.0], [2.0, 3.0]]),
+            )
+    finally:
+        resolve_fp8_mqa_logits_fn.cache_clear()
+    expected = torch.zeros(2, 2052)
+    expected[0, 0], expected[0, 2048], expected[1, 2049] = 2, 8, 48
+    torch.testing.assert_close(torch.cat(chunks), expected)
 
 
 if __name__ == "__main__":

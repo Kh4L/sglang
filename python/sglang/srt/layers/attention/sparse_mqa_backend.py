@@ -563,8 +563,9 @@ class SparseMqaAttnBackend(AttentionBackend):
         total = int(forward_batch.seq_lens_cpu.sum()) if max_len is not None else 0
         packed = 0 < total <= 1 << 20 and self.index_topk == 2048
         if packed:
-            import deep_gemm
+            from sglang.srt.layers.attention.dsa.utils import resolve_fp8_mqa_logits_fn
 
+            fp8_mqa_logits = resolve_fp8_mqa_logits_fn()
             lens = forward_batch.seq_lens.to(torch.int32)
             keys, scales = self.token_to_kv_pool.get_index_k_scale_buffer(
                 layer.layer_id, lens, page_table, total, max_len
@@ -594,7 +595,7 @@ class SparseMqaAttnBackend(AttentionBackend):
             requests = rows.requests[part]
             context_lens = rows.context_lens[part]
             if packed:
-                scores = deep_gemm.fp8_mqa_logits(
+                scores = fp8_mqa_logits(
                     index_q[part],
                     kv,
                     index_weights[part],
